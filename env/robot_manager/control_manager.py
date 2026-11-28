@@ -20,8 +20,13 @@ class MetaControl:  # Single control signal for one env step
             return {"position": position, "velocity": velocity}
 
         def process_gripper_val(robot_manager, robot, position, gripper_eps=0.2, env_idx=None):
-            real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
-            real_gripper_val = real_gripper_val[0]
+            real_gripper_val = robot_manager.gripper_reference(robot, env_idx)
+            rate = getattr(robot_manager, "finger_target_rate", None)
+            if rate is not None:
+                delta = rate * robot_manager.sim.step_dt
+                val = float(np.clip(position, real_gripper_val - delta, real_gripper_val + delta))
+                val = float(np.clip(val, *robot.gripper_scale))
+                return [val, val * robot.gripper_move["mimic"][1] + robot.gripper_move["mimic"][2]]
             scale = robot.gripper_scale
             percentage = np.abs(position - real_gripper_val) / (scale[1] - scale[0])
             if percentage < gripper_eps:

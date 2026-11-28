@@ -604,9 +604,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 key_name = self.robot_manager.process_name(robot.gripper_name)
                 if key_name in control_info.keys() and robot.ee_type == "gripper":
                     position = control_info[key_name]["position"][0]
-                    current_position = self.robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[
-                        env_idx
-                    ][0]
+                    current_position = self.robot_manager.gripper_reference(robot, env_idx)
                     if current_position is not None:
                         interp_count = int(np.floor(interpolation_nums * 0.8))
 

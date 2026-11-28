@@ -551,7 +551,9 @@ class SceneManager:
             "inst_config": inst_cfg,
         }
         if obj_type == "rigid":
+            category = prim_path.split("/")[-2]
             return RigidObject(
+                physics_profile=getattr(self, "rigid_profiles", {}).get(category),
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items() if k != "primitive_type"},  # RigidObject does not use inst_config
             )

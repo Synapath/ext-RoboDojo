@@ -9,7 +9,7 @@ from isaacsim.core.utils.string import find_unique_string_name
 import numpy as np
 from omegaconf import DictConfig
 import omni.usd
-from pxr import Gf, Sdf, Usd, UsdGeom
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 import torch
 
 from env.scene_manager.layout_manager import LayoutManager
@@ -29,6 +29,7 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         default_pos: tuple,
         default_ori: tuple,
         scale: tuple,
+        physics_profile=None,
     ):
         if usd_path:
             prim = add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
@@ -63,6 +64,15 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self.default_ori = default_ori
         self.scale = scale
         self.mass = min(self.physics_config.get("mass", 0.5), 0.5)
+        self.physics_profile = physics_profile
+        if physics_profile is not None:
+            self.mass = physics_profile[0]
+            # The strip asset has child rigid bodies but this task models a single strip.
+            # Disable nested actors in the instance layer; retain all collision meshes.
+            for child in Usd.PrimRange(prim):
+                if child != prim and child.HasAPI(UsdPhysics.RigidBodyAPI):
+                    child.RemoveAPI(UsdPhysics.RigidBodyAPI)
+            UsdPhysics.MassAPI.Apply(prim).CreateMassAttr().Set(self.mass)
         self.visible = self.visual_config.get("visible", True)
 
         self.physics_material_path = find_unique_string_name(
@@ -71,10 +81,17 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         )
         self.physics_material = PhysicsMaterial(
             prim_path=self.physics_material_path,
-            static_friction=self.physics_config.get("static_friction", 0.6),
-            dynamic_friction=self.physics_config.get("dynamic_friction", 1.5),
+            static_friction=physics_profile[1] if physics_profile else self.physics_config.get("static_friction", 0.6),
+            dynamic_friction=physics_profile[2] if physics_profile else self.physics_config.get("dynamic_friction", 1.5),
             restitution=self.physics_config.get("restitution", 0.0),
         )
+
+        if physics_profile is not None:
+            material = UsdShade.Material.Get(self.stage, self.physics_material_path)
+            for collider in Usd.PrimRange(prim):
+                if collider.HasAPI(UsdPhysics.CollisionAPI):
+                    UsdShade.MaterialBindingAPI.Apply(collider).Bind(
+                        material, UsdShade.Tokens.strongerThanDescendants, "physics")
 
         SingleGeometryPrim.__init__(
             self,
@@ -205,14 +222,15 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         """Configure physics properties (rigid type, mass) from instance config."""
         if self.mass <= 0:
             self.mass = 0.05
-        self.set_mass(self.mass)
+        if self.physics_profile is None:
+            self.set_mass(self.mass)
 
         if self._default_linear_velocity is not None or self._default_angular_velocity is not None:
             self.set_default_state(
                 linear_velocity=self._default_linear_velocity,
                 angular_velocity=self._default_angular_velocity,
             )
-        if self.physics_material is not None:
+        if self.physics_material is not None and self.physics_profile is None:
             self.apply_physics_material(physics_material=self.physics_material)
 
     def apply_saved_pose(self):

@@ -355,6 +355,12 @@ class RobotManager:
         else:
             return processed_name
 
+    def gripper_reference(self, robot, env_idx):
+        if getattr(self, "finger_target_rate", None) is not None:
+            arm = self.robot_key[self.robot_list.index(robot)]
+            return float(arm.data.joint_pos_target[env_idx, robot.gripper_joint_indices[0]].item())
+        return self.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx][0]
+
     def control_robot(
         self,
         meta_control_list=None,
