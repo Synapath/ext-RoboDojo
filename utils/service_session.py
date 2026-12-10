@@ -379,7 +379,7 @@ def _serve_jobs(args, run_job, app, profile, owner):
             env = None
             try:
                 profile.set_phase("configuration")
-                env = run_job(resident=True, owner=owner)
+                env = run_job(resident=True, owner=owner, action_type=spec["action_type"])
                 receipt.update({"environment_id": id(env), "simulator_id": id(env.sim),
                                 "num_envs": env.num_envs, "seed": spec["seed"],
                                 "eval_time": env.success_nums + env.fail_nums})

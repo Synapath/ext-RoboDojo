@@ -276,7 +276,7 @@ def _exit_for_shell_restart(env, fatal_msg):
     exit_for_shell_restart(env, fatal_msg)
 
 
-def main(env=None, resident=False, owner=None):
+def main(env=None, resident=False, owner=None, *, action_type=None):
     """Assemble the env config, build the eval env, and run the eval loop with
     PhysX crash/resume recovery until the requested episode count is reached.
     """
@@ -313,6 +313,8 @@ def main(env=None, resident=False, owner=None):
     deploy_cfg["trial_id"] = f"{task_name}-{os.environ['ROBODOJO_RUN_ID']}"
     deploy_cfg["action_case_id"] = f"{task_name}_case"
     deploy_cfg["repeat_index"] = None
+    if action_type is not None:
+        deploy_cfg["action_type"] = action_type
     env_cfg = OmegaConf.create(
         {
             "sim": load_yaml(os.path.join(ENV_CONFIG_PATH, "sim", eval_cfg["config"]["sim"] + ".yml")),

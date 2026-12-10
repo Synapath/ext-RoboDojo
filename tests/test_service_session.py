@@ -226,7 +226,7 @@ class ResidentContracts(unittest.TestCase):
         self.assertEqual(progress["unstable_layout_ids"], [11])
         self.assertEqual(progress["unstable_nums"], 1)
 
-    def test_mailbox_ack_waits_for_cleanup_and_identical_jobs_rebuild(self):
+    def test_mailbox_ack_waits_for_cleanup_and_passes_each_jobs_action_type(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root/"eval_result").mkdir()
@@ -235,9 +235,10 @@ class ResidentContracts(unittest.TestCase):
             request = self.request()
             (mailbox/"request.json").write_text(json.dumps(request))
             owner = EnvironmentOwner(SimpleNamespace())
-            released, replies = [], []
-            def run_job(*, resident, owner):
+            released, replies, action_types = [], [], []
+            def run_job(*, resident, owner, action_type):
                 self.assertIsNone(owner.env)
+                action_types.append(action_type)
                 env = SimpleNamespace(sim=object(), num_envs=1, success_nums=0, fail_nums=1)
                 owner.adopt(env)
                 return env
@@ -259,6 +260,7 @@ class ResidentContracts(unittest.TestCase):
                     raise SessionShutdown()
                 request.update(sequence=2, job_id="e"*32,
                                execution_id="e"*32 + "-shard-000")
+                request["spec"]["action_type"] = "joint"
                 (mailbox/"request.json").write_text(json.dumps(request))
             previous = os.getcwd()
             try:
@@ -272,6 +274,7 @@ class ResidentContracts(unittest.TestCase):
                 os.chdir(previous)
             self.assertEqual([r["mode"] for r in replies], ["cold","rebuild"])
             self.assertEqual([r["environment_generation"] for r in replies], [1,2])
+            self.assertEqual(action_types, ["ee", "joint"])
 
     def test_service_close_retains_partial_video_outside_the_result_namespace(self):
         events = []
