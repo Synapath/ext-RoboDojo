@@ -198,6 +198,8 @@ def completed_progress(env):
         "fail_nums": env.fail_nums, "total_score": env.total_score,
         "details": env.eval_result["details"],
         "abandoned_layout_ids": sorted(env.abandoned_seeds),
+        "unstable_layout_ids": sorted(env.unstable_seeds),
+        "unstable_nums": env.unstable_nums,
     }, allow_nan=False))
 
 
@@ -377,7 +379,7 @@ def _serve_jobs(args, run_job, app, profile, owner):
             env = None
             try:
                 profile.set_phase("configuration")
-                env = run_job(resident=True, owner=owner)
+                env = run_job(resident=True, owner=owner, action_type=spec["action_type"])
                 receipt.update({"environment_id": id(env), "simulator_id": id(env.sim),
                                 "num_envs": env.num_envs, "seed": spec["seed"],
                                 "eval_time": env.success_nums + env.fail_nums})

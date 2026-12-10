@@ -91,11 +91,22 @@ def test_native_joint_keys_dimensions_and_action_selection():
     validate = session_tests.load_method("src/eval_client/eval_env.py", "EvalEnv",
                                         "validate_action_dict", {"np": np, "deepcopy": deepcopy})
     select = session_tests.load_method("src/eval_client/eval_env.py", "EvalEnv", "get_action_type", {})
-    env = SimpleNamespace(robot_action_dim_info={"arm_dim": [6, 6], "ee_dim": [1, 1]},
-                          robot_manager=SimpleNamespace(
-                              robot_list=[SimpleNamespace(type="target", arm_name=f"{side}_arm")
-                                          for side in ("left", "right")],
-                              process_name=lambda name: name + "_joint_state"))
+    scope = {"np": np}
+    check_numeric = session_tests.load_method(
+        "src/eval_client/eval_env.py", "EvalEnv", "_has_bool_or_non_real_numeric", scope
+    )
+    scope["EvalEnv"] = SimpleNamespace(_has_bool_or_non_real_numeric=check_numeric)
+    env = SimpleNamespace(
+        robot_action_dim_info={"arm_dim": [6, 6], "ee_dim": [1, 1]},
+        _has_bool_or_non_real_numeric=check_numeric,
+        robot_manager=SimpleNamespace(
+            robot_list=[
+                SimpleNamespace(type="target", arm_name=f"{side}_arm", gripper_name=f"{side}_ee")
+                for side in ("left", "right")
+            ],
+            process_name=lambda name: name + "_joint_state",
+        ),
+    )
     action = {f"{side}_{part}_joint_state": [0.] * size
               for side in ("left", "right") for part, size in (("arm", 6), ("ee", 1))}
     validate(env, action)

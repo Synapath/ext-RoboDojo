@@ -32,8 +32,10 @@ must not confuse those command/readout fields. Call
 `stop_continuous_recording()` before reset, then `save_video` to finalize native
 per-camera MP4s. The adjacent `.summary.json` records start/last/stop counters,
 stride and sample count. A stop between scheduled frames is explicit; its final
-unsampled tail is less than one video interval. Interrupted close retains partial
-writer files instead of discarding them. This mode is opt-in and does not change
+unsampled tail is less than one video interval. Interrupted close retains decodable
+partial videos under the run's `_partial_videos/` directory. Successful service
+batches publish their episode videos and telemetry alongside the result under
+the same result-store lock. This mode is opt-in and does not change
 legacy policy observation/recording behavior or native scoring.
 
 Render-product teardown always releases every annotator and the product. An
