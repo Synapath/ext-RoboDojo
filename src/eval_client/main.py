@@ -1,16 +1,20 @@
 import argparse
-from datetime import datetime
 import importlib
 import json
 import os
-import sys
+from pathlib import Path
 
 from utils.performance import PROFILE, close_profiled_app
 from utils.eval_allocation import effective_num_envs
 
 from isaaclab.app import AppLauncher
 
-MAX_INPROC_RESTARTS = 3
+from src.eval_client.path_utils import make_run_id, safe_path_component
+from src.eval_client.recovery import (
+    MAX_INPROC_RESTARTS,
+    exit_for_shell_restart,
+    restart_or_exit,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--task_name", type=str)
@@ -73,6 +77,9 @@ from env.global_configs import BENCHMARK, ROOT_DIR
 
 task_registry = importlib.import_module(f"task.{BENCHMARK}.task_registry")
 
+if args_cli.headless:
+    args_cli.video = True
+
 
 class PhysXBrokenError(Exception):
     pass
@@ -110,7 +117,8 @@ def _physx_monitor_needed(task_name) -> bool:
 # main.py directly we generate one here and propagate it via the
 # environment so subsequent execv calls see the same value.
 if not os.environ.get("ROBODOJO_RUN_ID"):
-    os.environ["ROBODOJO_RUN_ID"] = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    os.environ["ROBODOJO_RUN_ID"] = make_run_id()
+os.environ["ROBODOJO_RUN_ID"] = safe_path_component(os.environ["ROBODOJO_RUN_ID"], "ROBODOJO_RUN_ID")
 
 enable_monitor = _physx_monitor_needed(args_cli.task_name)
 print(f"[main] PhysX monitor enabled={enable_monitor} (task={args_cli.task_name})")
@@ -135,11 +143,12 @@ simulation_app = app_launcher.app
 
 from omegaconf import OmegaConf
 
-from env.global_configs import *
+from env.global_configs import ENV_CONFIG_PATH
 from src.eval_client.eval_env import create_eval_env
+from src.vlm_rubric.result_store import ResultStoreError, load_simulator_manifest
 from utils.cluttered_generator import UnStableError
 from utils.load_file import load_yaml
-from utils.pipeline_utils import *
+from utils.pipeline_utils import process_config, process_randomization, resolve_random_task_num_envs
 
 BENCHMARK_PATH = os.path.join(ROOT_DIR, "task", BENCHMARK)
 
@@ -155,33 +164,36 @@ def _resume_manifest_path(eval_cfg, run_id):
     constructing the env. Keeping the layout aligned avoids drift between
     the writer and reader paths.
     """
+    safe_task_name = safe_path_component(eval_cfg["task_name"], "task_name")
+    safe_policy_name = safe_path_component(eval_cfg["policy_name"], "policy_name")
+    safe_config_name = safe_path_component(eval_cfg["config_name"], "config_name")
+    safe_additional_info = safe_path_component(eval_cfg.get("additional_info", ""), "additional_info", allow_empty=True)
+    safe_run_id = safe_path_component(run_id, "ROBODOJO_RUN_ID")
+    eval_seed_component = safe_path_component(f"{eval_cfg.get('seed', 0)}_{safe_additional_info}", "eval seed")
     return os.path.join(
-        "eval_result",
+        os.environ.get("ROBODOJO_OUTPUT_ROOT", "eval_result"),
         BENCHMARK,
-        eval_cfg["task_name"],
-        eval_cfg["policy_name"],
-        eval_cfg["config_name"],
-        f"{eval_cfg.get('seed', 0)}_{eval_cfg.get('additional_info', '')}",
-        f"_resume_{run_id}.json",
+        safe_task_name,
+        safe_policy_name,
+        safe_config_name,
+        eval_seed_component,
+        f"_resume_{safe_run_id}.json",
     )
 
 
 def _load_resume_manifest(eval_cfg, run_id):
     """Return parsed manifest dict, or None if no resume is in progress."""
     path = _resume_manifest_path(eval_cfg, run_id)
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as fp:
-            data = json.load(fp)
-    except Exception as e:
-        print(f"[main] failed to load resume manifest at {path}: {e}; ignoring.")
+    data = load_simulator_manifest(Path(path))
+    if data is None:
         return None
     print(
         f"[main] resuming from manifest {path} "
         f"(success={data.get('success_nums')} fail={data.get('fail_nums')} "
+        f"unstable={data.get('unstable_nums', 0)} "
         f"completed={len(data.get('completed_layout_ids') or [])} "
         f"abandoned={len(data.get('abandoned_layout_ids') or [])} "
+        f"unstable_layouts={len(data.get('unstable_layout_ids') or [])} "
         f"restart_count={data.get('restart_count', 0)})"
     )
     return data
@@ -212,47 +224,56 @@ def _close_model_client(env):
         print(f"[main] failed to close model client: {e}")
 
 
-def _restart_or_exit(env, simulation_app, fatal_msg):
-    """Persist progress and either os.execv-restart or sys.exit(99).
+def _restart_or_exit(env, *recovery_args):
+    """Compatibility wrapper around the simulator-independent recovery helper.
 
-    Bounded by ROBODOJO_FATAL_RESTART_COUNT env var so a persistent hardware
-    failure cannot put us in an infinite loop. The bash retry loop in
-    eval_policy.sh provides a second layer of bounded restarts.
+    The current entry point passes ``(env, fatal_msg)``.  The former private
+    helper accepted a now-unused ``simulation_app`` between those arguments,
+    so accepting both forms keeps integrations that call it directly working
+    while ensuring fatal recovery never closes Kit first.
     """
-    restart_count = int(os.environ.get("ROBODOJO_FATAL_RESTART_COUNT", "0")) + 1
-    try:
-        env.persist_resume_manifest(restart_count=restart_count)
-    except Exception as e:
-        print(f"[FATAL] persist_resume_manifest failed: {e}")
-    print(
-        f"[FATAL] PhysX kernel failure detected: {fatal_msg}; persisted manifest. "
-        f"In-process restart attempt {restart_count}/{MAX_INPROC_RESTARTS}."
+
+    if len(recovery_args) == 1:
+        fatal_msg = recovery_args[0]
+    elif len(recovery_args) == 2:
+        _, fatal_msg = recovery_args
+    else:
+        raise TypeError("_restart_or_exit() expects env and fatal message")
+    restart_or_exit(env, fatal_msg, max_restarts=MAX_INPROC_RESTARTS)
+
+
+FATAL_INFRA_EXCEPTIONS = (
+    ImportError,
+    ConnectionError,
+    TimeoutError,
+    FileNotFoundError,
+    PermissionError,
+    OSError,
+)
+
+
+def _is_fatal_infra_error(exc: Exception) -> bool:
+    if isinstance(exc, FATAL_INFRA_EXCEPTIONS):
+        return True
+    return any(
+        cls.__module__.startswith("websockets") and cls.__name__ == "WebSocketException" for cls in type(exc).__mro__
     )
+
+
+def _close_failed_evaluation(env):
+    _close_model_client(env)
     try:
-        simulation_app.close()
+        env.close()
     except Exception:
         pass
-    if restart_count <= MAX_INPROC_RESTARTS:
-        os.environ["ROBODOJO_FATAL_RESTART_COUNT"] = str(restart_count)
-        print(f"[FATAL] os.execv self-restart with run_id={os.environ.get('ROBODOJO_RUN_ID')}")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-    print(f"[FATAL] in-process restart cap reached ({MAX_INPROC_RESTARTS}); exiting with rc=99 for bash-level retry.")
-    sys.exit(99)
+    if enable_monitor:
+        get_monitor().shutdown()
 
 
 def _exit_for_shell_restart(env, fatal_msg):
-    """Persist progress, then let eval_policy.sh restart a fresh process."""
-    restart_count = int(os.environ.get("ROBODOJO_FATAL_RESTART_COUNT", "0"))
-    try:
-        env.persist_resume_manifest(restart_count=restart_count)
-    except Exception as e:
-        print(f"[FATAL] persist_resume_manifest failed: {e}")
-    print(f"[FATAL] PhysX requested shell-level restart: {fatal_msg}; exiting with rc=99 for bash-level retry.")
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(99)
+    """Compatibility wrapper that leaves shell-level recovery to the script."""
+
+    exit_for_shell_restart(env, fatal_msg)
 
 
 def main(env=None, resident=False, owner=None):
@@ -323,10 +344,7 @@ def main(env=None, resident=False, owner=None):
     )
     capped_num_envs = resolve_random_task_num_envs(task_name, num_envs, env_cfg.sim)
     if capped_num_envs != num_envs:
-        print(
-            f"[main] Random task {task_name}: num_envs capped "
-            f"{num_envs} -> {capped_num_envs} "
-        )
+        print(f"[main] Random task {task_name}: num_envs capped {num_envs} -> {capped_num_envs} ")
     num_envs = capped_num_envs
     if not eval_batch and num_envs != 1:
         print(
@@ -441,18 +459,32 @@ def main(env=None, resident=False, owner=None):
                 raise
             if get_monitor().requires_shell_restart():
                 _exit_for_shell_restart(env, str(e))
-            _restart_or_exit(env, simulation_app, str(e))
+            _restart_or_exit(env, str(e))
 
         except PhysXBrokenError as e:
             if resident:
                 raise
-            # Monitor caught the warning in time.
-            bad_envs = sorted(e.broken_envs)
+            # Monitor caught the warning in time. Abandon broken-env seeds and
+            # refill from the queue rather than counting simulator errors as
+            # policy failures.
+            active_env_slots = set(getattr(env, "current_env_seed_map", {}).keys())
+            active_bad = sorted(i for i in e.broken_envs if i in active_env_slots)
+            if active_bad:
+                bad_envs = active_bad
+            else:
+                bad_envs = None
+                env.seed_manager.eval_step()
 
         except UnStableError:
             if resident:
                 raise
             env.seed_manager.eval_step()
+        except ResultStoreError:
+            # The service owner retains interrupted artifacts and retires its environment.
+            if resident:
+                raise
+            _close_failed_evaluation(env)
+            raise
         except Exception as e:
             if resident:
                 raise
@@ -467,15 +499,28 @@ def main(env=None, resident=False, owner=None):
                 fatal_msg = get_monitor().get_fatal_message() or str(e)
                 if get_monitor().requires_shell_restart():
                     _exit_for_shell_restart(env, fatal_msg)
-                _restart_or_exit(env, simulation_app, fatal_msg)
-            bad = {i for i in get_monitor().get_broken_envs() if i < env.num_envs} if enable_monitor else set()
+                _restart_or_exit(env, fatal_msg)
+            active_env_slots = set(getattr(env, "current_env_seed_map", {}).keys())
+            bad = {i for i in get_monitor().get_broken_envs() if i in active_env_slots} if enable_monitor else set()
             if bad:
                 print(
                     f"[PhysX] downstream exception {type(e).__name__} with "
                     f"monitor broken_envs={sorted(bad)}; treating as PhysX break."
                 )
                 bad_envs = sorted(bad)
+            elif _is_fatal_infra_error(e):
+                print(
+                    f"[Eval] fatal infrastructure error ({type(e).__name__}); aborting evaluation.",
+                    flush=True,
+                )
+                _close_failed_evaluation(env)
+                raise
             else:
+                try:
+                    env.record_batch_failure(e)
+                except ResultStoreError:
+                    _close_failed_evaluation(env)
+                    raise
                 env.seed_manager.eval_step()
 
         if bad_envs is not None:
@@ -483,12 +528,18 @@ def main(env=None, resident=False, owner=None):
             # retry this round iff there is at least one real seed left.
             bad_seeds = env.get_seeds_for_envs(bad_envs)
             env.abandoned_seeds.update(bad_seeds)
+            try:
+                env.persist_resume_manifest()
+            except Exception as persist_error:
+                print(f"[PhysX] persist_resume_manifest after abandon failed: {persist_error}", flush=True)
 
             replacements = env.seed_manager.get_seeds(max_count=len(bad_envs)) or []
             bad_env_set = set(bad_envs)
+            active_bad = bad_env_set & set(env.current_env_seed_map)
+            already_unstable_seeds = set(getattr(env, "unstable_seeds", ()))
             new_batch = [None] * env.num_envs
             for env_idx, seed in env.current_env_seed_map.items():
-                if env_idx not in bad_env_set:
+                if env_idx not in bad_env_set and seed not in already_unstable_seeds:
                     new_batch[env_idx] = seed
             for k, env_idx in enumerate(bad_envs):
                 if k < len(replacements):
@@ -502,8 +553,8 @@ def main(env=None, resident=False, owner=None):
                 f"real_remaining={real_remaining}"
             )
             env.close()
-            if real_remaining == 0:
-                print("[PhysX] no real seeds remaining in this batch, advancing.")
+            if real_remaining == 0 or not active_bad:
+                print("[PhysX] no actionable seeds remaining in this batch, advancing.")
                 retry_round = False
             else:
                 retry_round = True
@@ -533,7 +584,6 @@ def main(env=None, resident=False, owner=None):
         if not resident:
             env.close()
 
-    _delete_resume_manifest(env)
     _close_model_client(env)
     if resident:
         env.model_client = None
@@ -541,6 +591,10 @@ def main(env=None, resident=False, owner=None):
             raise RuntimeError("Resident evaluation did not complete its denominator")
         return env
     env.close()
+    if env.success_nums + env.fail_nums >= eval_num:
+        _delete_resume_manifest(env)
+    if enable_monitor:
+        get_monitor().shutdown()
     close_profiled_app(simulation_app)
 
 

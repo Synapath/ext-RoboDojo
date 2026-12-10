@@ -1,7 +1,6 @@
 """CPU-only contracts for resident transport and evaluation-state reset."""
 import ast
 from copy import deepcopy
-from datetime import datetime
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,12 +9,15 @@ import sys
 import gc
 import json
 import tempfile
+from tempfile import mkdtemp
 import weakref
 from unittest.mock import patch
 
 from utils.service_session import (validate_request, environment_mode, retire_environment,
     EnvironmentOwner, SessionShutdown, collect_environment, completed_progress, _serve_jobs, serve)
 from utils.performance import WallProfile
+from src.eval_client.path_utils import safe_path_component, validate_resume_save_dir
+from src.vlm_rubric.result_store import resume_simulator_details, sim_score_value, sim_success_value
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -214,11 +216,15 @@ class ResidentContracts(unittest.TestCase):
 
     def test_progress_transfer_has_no_environment_or_mutable_alias(self):
         env = SimpleNamespace(video_writers={}, save_dir="result", success_nums=1, fail_nums=2,
-            total_score=1.5, eval_result={"details":{0:{"layout_id":7}}}, abandoned_seeds=set())
+            total_score=1.5, eval_result={"details":{0:{"layout_id":7}}}, abandoned_seeds=set(),
+            unstable_seeds={11}, unstable_nums=1)
         progress = completed_progress(env)
         env.eval_result["details"][0]["layout_id"] = 99
         self.assertEqual(progress["details"]["0"]["layout_id"], 7)
         self.assertEqual(progress["fail_nums"], 2)
+        env.unstable_seeds.add(15)
+        self.assertEqual(progress["unstable_layout_ids"], [11])
+        self.assertEqual(progress["unstable_nums"], 1)
 
     def test_mailbox_ack_waits_for_cleanup_and_identical_jobs_rebuild(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -267,19 +273,46 @@ class ResidentContracts(unittest.TestCase):
             self.assertEqual([r["mode"] for r in replies], ["cold","rebuild"])
             self.assertEqual([r["environment_generation"] for r in replies], [1,2])
 
-    def test_service_close_retains_partial_video_instead_of_abort(self):
+    def test_service_close_retains_partial_video_outside_the_result_namespace(self):
         events = []
-        close = load_method("src/eval_client/eval_env.py", "EvalEnv", "close",
-            {"os":os, "super":lambda:SimpleNamespace(close=lambda:events.append("env"))})
-        writer = SimpleNamespace(close=lambda **kwargs:events.append("video-close"))
-        env = SimpleNamespace(video_writers={0:{"head":writer}},
-            stop_continuous_recording=lambda:events.append("video-clock-stop"),
-            obs_manager=SimpleNamespace(reset=lambda:events.append("obs")),
-            _abort_video_writers=lambda:self.fail("partial evidence cannot be deleted"))
-        with patch.dict(os.environ, {"SIM_SERVICE_SESSION_ID":"a"*32}):
-            close(env)
-        self.assertEqual(events, ["video-clock-stop","video-close","obs","env"])
-        self.assertEqual(env.video_writers, {})
+        path = "src/eval_client/eval_env.py"
+        close = load_method(path, "EvalEnv", "close", {
+            "os": os, "super": lambda: SimpleNamespace(close=lambda: events.append("env")),
+        })
+        retain = load_method(path, "EvalEnv", "_retain_partial_video_writers", {
+            "os": os, "Path": Path, "mkdtemp": mkdtemp,
+        })
+        abort = load_method(path, "EvalEnv", "_abort_video_writers", {})
+        release = load_method(path, "EvalEnv", "_release_encoder_directory", {})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scratch = root / "_stream"
+            scratch.mkdir()
+            video = scratch / "env0_head.tmp.mp4"
+            video.write_bytes(b"fixture frames")
+            writer = SimpleNamespace(
+                out_path=video, close=lambda **kw: events.append("video-close"),
+                abort=lambda: video.unlink(missing_ok=True),
+            )
+            env = SimpleNamespace(
+                save_dir=root, video_writers={0: {"head": writer}}, _video_workspace=None,
+                telemetry={0: object()}, telemetry_actions={0: object()},
+                stop_continuous_recording=lambda: events.append("video-clock-stop"),
+                obs_manager=SimpleNamespace(reset=lambda: events.append("obs")),
+            )
+            env._abort_video_writers = lambda: abort(env)
+            env._release_encoder_directory = lambda: release(env)
+            env._retain_partial_video_writers = lambda: retain(env)
+            with patch.dict(os.environ, {"SIM_SERVICE_SESSION_ID": "a" * 32}):
+                close(env)
+            self.assertEqual(events, ["video-clock-stop", "video-close", "obs", "env"])
+            self.assertEqual(env.video_writers, {})
+            self.assertEqual(env.telemetry, {})
+            self.assertEqual(env.telemetry_actions, {})
+            self.assertFalse(video.exists())
+            self.assertEqual(list(root.glob("episode_*.mp4")), [])
+            retained, = (root / "_partial_videos").glob("*/env0_head.tmp.mp4")
+            self.assertEqual(retained.read_bytes(), b"fixture frames")
 
     def test_failed_job_cleans_up_and_never_acknowledges_success(self):
         for failure in ("job", "cleanup"):
@@ -337,57 +370,91 @@ class ResidentContracts(unittest.TestCase):
         self.assertIsNone(receipt["cleanup_error"])
         self.assertEqual(events, ["unsubscribe", "ready-reset", "application-close"])
 
-    def test_configure_evaluation_resets_all_job_state_without_replacing_sim(self):
-        namespace = {"deepcopy": deepcopy, "os": os, "datetime": datetime, "BENCHMARK": "RoboDojo",
-                     "ObsManager": DummyManager, "SeedManager": DummyManager, "WsModelClient": DummyManager,
-                     "get_robot_action_dim_info": lambda **kw: {}, "profiled": lambda name: lambda fn: fn,
-                     "_patch_websockets_proxy_compat": lambda: None}
-        configure = load_method("src/eval_client/eval_env.py", "EvalEnv", "configure_evaluation", namespace)
-        env = SimpleNamespace(num_envs=1, dt=.004, sim=object(), video_writers={},
-                              scene_manager=SimpleNamespace(layout_manager=SimpleNamespace(replay=False)),
-                              _sweep_stream_dir=lambda: None)
-        config = SimpleNamespace(sim=SimpleNamespace(scene=SimpleNamespace(num_envs=1), seed=[0]),
-                                 eval_cfg={"task_name": "stack_bowls", "policy_name": "Pi_05",
-                                           "config_name": "arx_x5", "eval_num": 1, "seed": 0},
-                                 deploy_cfg={"port": 9999})
-        with patch.dict(os.environ, {"ROBODOJO_RUN_ID": "service-first"}):
+    def test_configure_evaluation_resets_job_state_and_restores_a_resident_result(self):
+        namespace = {
+            "deepcopy": deepcopy, "os": os, "Path": Path, "BENCHMARK": "RoboDojo",
+            "ObsManager": DummyManager, "SeedManager": DummyManager, "WsModelClient": DummyManager,
+            "get_robot_action_dim_info": lambda **kw: {}, "profiled": lambda name: lambda fn: fn,
+            "_patch_websockets_proxy_compat": lambda: None,
+            "safe_path_component": safe_path_component, "validate_resume_save_dir": validate_resume_save_dir,
+            "resume_simulator_details": resume_simulator_details,
+            "sim_score_value": sim_score_value, "sim_success_value": sim_success_value,
+        }
+        path = "src/eval_client/eval_env.py"
+        configure = load_method(path, "EvalEnv", "configure_evaluation", namespace)
+        release = load_method(path, "EvalEnv", "_release_encoder_directory", {})
+        env = SimpleNamespace(
+            num_envs=1, dt=.004, sim=object(), video_writers={}, capture_manager=SimpleNamespace(),
+            scene_manager=SimpleNamespace(layout_manager=SimpleNamespace(replay=False)),
+        )
+        env._release_encoder_directory = lambda: release(env)
+        config = SimpleNamespace(
+            sim=SimpleNamespace(scene=SimpleNamespace(num_envs=1), seed=[0]),
+            eval_cfg={"task_name": "stack_bowls", "policy_name": "Pi_05",
+                      "config_name": "arx_x5", "eval_num": 2, "seed": 0},
+            deploy_cfg={"port": 9999},
+        )
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "ROBODOJO_OUTPUT_ROOT": temporary, "ROBODOJO_RUN_ID": "service-first",
+            "SIM_SERVICE_SESSION_ID": "session",
+        }):
             configure(env, config)
-        client, seed_manager, obs_manager, simulator = env.model_client, env.seed_manager, env.obs_manager, env.sim
-        env.success_nums, env.fail_nums, env.total_score, env.unstable_nums = 3, 7, 9, 5
-        env.eval_result["details"][0] = {"layout_id": 8}
-        env.abandoned_seeds.add(9)
-        env.current_env_seed_map[0] = 8
-        config.eval_cfg["seed"] = 1
-        with patch.dict(os.environ, {"ROBODOJO_RUN_ID": "service-next", "ROBODOJO_OUTPUT_ROOT": "eval_result/new"}):
-            configure(env, config)
-        self.assertIs(env.sim, simulator)
-        self.assertTrue(client.closed)
-        self.assertIsNot(env.model_client, client)
-        self.assertIsNot(env.seed_manager, seed_manager)
-        self.assertIsNot(env.obs_manager, obs_manager)
-        self.assertEqual((env.success_nums, env.fail_nums, env.total_score, env.unstable_nums), (0, 0, 0, 0))
-        self.assertEqual(env.eval_result["details"], {})
-        self.assertEqual(env.abandoned_seeds, set())
-        self.assertEqual(env.current_env_seed_map, {})
-        self.assertEqual(env.eval_seed, 1)
-        self.assertTrue(env.save_dir.startswith("eval_result/new/"))
-        self.assertTrue(env.save_dir.endswith("service-next"))
-        self.assertEqual(env.seed_manager.completed, {"completed_layout_ids": [], "abandoned_layout_ids": []})
+            client = env.model_client
+            simulator = env.sim
+            env.eval_result["details"][0] = {"layout_id": 8}
+            env.current_env_seed_map[0] = 8
+            config.eval_cfg["seed"] = 1
+            with patch.dict(os.environ, {"ROBODOJO_RUN_ID": "service-next"}):
+                configure(env, config)
+                self.assertIs(env.sim, simulator)
+                self.assertTrue(client.closed)
+                self.assertTrue(env.capture_manager.require_stable_topology)
+                self.assertEqual((env.success_nums, env.fail_nums, env.total_score, env.unstable_nums), (0, 0, 0, 0))
+                self.assertEqual(env.eval_result["details"], {})
+                self.assertEqual(env.current_env_seed_map, {})
+                self.assertEqual(env.eval_seed, 1)
+                self.assertTrue(env.save_dir.endswith("service-next"))
+
+                env.eval_result["details"][0] = {"layout_id": 7, "success": True, "score": 1.0}
+                env.success_nums, env.total_score = 1, 1.0
+                env.abandoned_seeds.add(9)
+                env.unstable_seeds.add(11)
+                env.unstable_nums = 1
+                progress = completed_progress(env)
+                configure(env, config, resume_state=progress)
+                self.assertEqual((env.success_nums, env.fail_nums, env.unstable_nums), (1, 0, 1))
+                self.assertEqual(env.eval_result["details"][0]["layout_id"], 7)
+                self.assertEqual(env.seed_manager.completed, {
+                    "completed_layout_ids": [7], "abandoned_layout_ids": [9], "unstable_layout_ids": [11],
+                })
 
     def test_live_video_writer_prevents_reconfiguration(self):
         configure = load_method("src/eval_client/eval_env.py", "EvalEnv", "configure_evaluation", {})
         with self.assertRaises(RuntimeError):
             configure(SimpleNamespace(video_writers={0: object()}), None)
 
-    def test_camera_soft_reset_does_not_duplicate_render_products(self):
-        reset = load_method("env/camera_manager/capture/tiled_capture_manager.py", "TiledCaptureManager", "reset", {})
-        capture = SimpleNamespace(tiled_cameras=[object()], num_cams=1,
-                                  cameras=[[SimpleNamespace(prim_path="/camera")]], camera_prim_paths=[["/camera"]],
-                                  init_cameras=lambda: self.fail("must reuse existing camera"))
+    def test_camera_soft_reset_reuses_products_and_only_standalone_rebuilds_on_mismatch(self):
+        file = "env/camera_manager/capture/tiled_capture_manager.py"
+        reset = load_method(file, "TiledCaptureManager", "reset", {})
+        can_reuse = load_method(file, "TiledCaptureManager", "_can_reuse_tiled_cameras", {})
+        device_camera = SimpleNamespace(prim_path="/camera", _resolution=(32, 24))
+        product = SimpleNamespace(_render_product=object(), camera_resolution=(32, 24))
+        rebuilt = []
+        capture = SimpleNamespace(
+            tiled_cameras=[product], num_envs=1, camera_prim_paths=[["/camera"]], require_stable_topology=True,
+            camera_manager=SimpleNamespace(cameras=[[device_camera]], camera_names=[["head"]]),
+            init_cameras=lambda: rebuilt.append(True),
+        )
+        capture._can_reuse_tiled_cameras = lambda: can_reuse(capture)
         reset(capture)
-        capture.cameras[0][0].prim_path = "/changed"
-        with self.assertRaises(RuntimeError):
+        self.assertEqual(rebuilt, [])
+        self.assertIs(capture.cameras, capture.camera_manager.cameras)
+        device_camera.prim_path = "/changed"
+        with self.assertRaisesRegex(RuntimeError, "Camera topology changed"):
             reset(capture)
+        capture.require_stable_topology = False
+        reset(capture)
+        self.assertEqual(rebuilt, [True])
 
     def test_renderer_history_cleared_after_layout_before_native_warmup(self):
         events = []
@@ -396,6 +463,7 @@ class ResidentContracts(unittest.TestCase):
         omni = SimpleNamespace(usd=usd)
         setup = load_method("src/eval_client/eval_env.py", "EvalEnv", "setup_scene", {"os": os})
         env = SimpleNamespace(num_envs=1, unstable_nums=0, episode_nums=1, physx_monitor_enabled=False,
+            unstable_envs=set(), current_env_seed_map={0: 7}, contact_monitor=None,
             scene_manager=SimpleNamespace(apply_saved_poses=lambda **kw: events.append("layout"),
                 layout_manager=SimpleNamespace(check_layout_stability=lambda env: (True, []))),
             _align_layout_success=lambda: None, render=lambda: events.append("render"),

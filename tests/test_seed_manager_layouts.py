@@ -29,7 +29,8 @@ class SeedManagerLayoutContracts(unittest.TestCase):
             manager.init_eval()
             self.assertEqual(manager.seed_list, [2, 7, 11])
             self.assertEqual(manager.get_seeds(), [2, 7])
-            self.assertEqual(manager.get_seeds(), [11, 11])
+            self.assertEqual(manager.get_seeds(), [11, None])
+            self.assertIsNone(manager.get_seeds())
 
     def test_explicit_shard_layouts_never_escape_the_assignment(self):
         with tempfile.TemporaryDirectory() as temporary, patch(
@@ -48,6 +49,10 @@ class SeedManagerLayoutContracts(unittest.TestCase):
             self.assertEqual(manager.seed_list, [2, 11])
             self.assertEqual(manager.get_seeds(max_count=2), [2, 11])
             self.assertIsNone(manager.get_seeds(max_count=2))
+
+            manager.init_eval(completed_layout_ids=[2], abandoned_layout_ids=[7], unstable_layout_ids=[11])
+            self.assertEqual(manager.seed_list, [])
+            self.assertIsNone(manager.get_seeds())
 
     def test_missing_duplicate_or_unsorted_explicit_layouts_fail(self):
         for layout_ids in ([2, 2], [11, 2], [2, 99], [2, "11"], [2, True]):

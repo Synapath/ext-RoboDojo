@@ -173,7 +173,7 @@ class CameraView(XFormPrim):
         prim_paths_expr: str = None,
         name: str = "camera_prim_view",
         camera_resolution: Tuple[int, int] = (256, 256),
-        output_annotators: List[str] | None = ["rgb", "depth"],
+        output_annotators: List[str] | None = None,
         positions: np.ndarray | torch.Tensor | wp.array | None = None,
         translations: np.ndarray | torch.Tensor | wp.array | None = None,
         orientations: np.ndarray | torch.Tensor | wp.array | None = None,
@@ -192,7 +192,7 @@ class CameraView(XFormPrim):
             visibilities=visibilities,
             reset_xform_properties=reset_xform_properties,
         )
-        self._output_annotators = output_annotators
+        self._output_annotators = ["rgb", "depth"] if output_annotators is None else list(output_annotators)
         self._annotators = dict()
         self.camera_resolution = camera_resolution
         self._tiled_render_product = None
@@ -205,14 +205,17 @@ class CameraView(XFormPrim):
     def _clean_up_tiled_sensor(self):
         """Clean up the sensor by detaching annotators and destroying render products, and removing related prims."""
         product = getattr(self, "_render_product", None)
+        if product is None:
+            product = getattr(self, "_tiled_render_product", None)
         if product is not None:
             from utils.camera_cleanup import release_render_product
             annotators = dict(self._annotators)
-            path = self._render_product_path
+            path = getattr(self, "_render_product_path", None) or product.path
             # Clear ownership before releasing so a later __del__ is idempotent,
             # even if an unexpected SDK error is propagated after cleanup.
             self._annotators.clear()
             self._render_product = None
+            self._tiled_render_product = None
             self._render_product_path = None
             self._cleanup_warnings = release_render_product(product, annotators, path)
 

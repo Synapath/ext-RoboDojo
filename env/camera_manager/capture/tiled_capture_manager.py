@@ -43,6 +43,7 @@ class TiledCaptureManager:
         self.cameras: List[List[Camera]] = camera_manager.cameras
         self.camera_names: List[List[str]] = camera_manager.camera_names
         self.tiled_cameras: List[CameraView] = []
+        self.require_stable_topology = False
         self.camera_prim_paths: List[List[str]] = []
         # Pre-allocated output buffers for each camera and annotator to reduce memory allocation
         # Format: {cam_id: {annotator_name: wp.array}}
@@ -53,11 +54,32 @@ class TiledCaptureManager:
         Initialize the capture manager.
         This method should be called before the simulation context is created.
         """
-        if len(self.cameras) == 0:
-            self.cameras = self.camera_manager.cameras
-            self.camera_names = self.camera_manager.camera_names
+        self.cameras = self.camera_manager.cameras
+        self.camera_names = self.camera_manager.camera_names
         self.num_cams = len(self.cameras[0])
         self.sim = sim
+
+    def _clear_tiled_cameras(self):
+        """Release each owned render product and surface unexpected SDK failures."""
+        self.cleanup_warnings = []
+        errors = []
+        for camera in self.tiled_cameras:
+            if camera is None:
+                continue
+            try:
+                camera.close()
+            except Exception as error:
+                errors.append(error)
+            self.cleanup_warnings.extend(getattr(camera, "_cleanup_warnings", ()))
+        self.tiled_cameras.clear()
+        self.tiled_render_products.clear()
+        self.annotator.clear()
+        self.annotator_type.clear()
+        self.annotator_device.clear()
+        self._output_buffers.clear()
+        self.camera_prim_paths.clear()
+        if errors:
+            raise RuntimeError("Failed to release tiled camera resources") from errors[0]
 
     def init_cameras(self):
         """
@@ -66,7 +88,10 @@ class TiledCaptureManager:
         2. Get all render_product control
         3. Attach Annotator
         """
-        self.camera_prim_paths.clear()
+        self.cameras = self.camera_manager.cameras
+        self.camera_names = self.camera_manager.camera_names
+        self.num_cams = len(self.cameras[0])
+        self._clear_tiled_cameras()
         for env_id in range(self.num_envs):
             self.camera_prim_paths.append([])
             for camera in self.cameras[env_id]:
@@ -175,6 +200,26 @@ class TiledCaptureManager:
             data.append(cam_data)
         return data
 
+    def _can_reuse_tiled_cameras(self) -> bool:
+        """Return whether existing tiled cameras match the current camera layout."""
+        cameras = self.camera_manager.cameras
+        if not self.tiled_cameras or not cameras or len(cameras) != self.num_envs:
+            return False
+        num_cams = len(cameras[0])
+        if len(self.tiled_cameras) != num_cams:
+            return False
+        expected_paths = [[camera.prim_path for camera in cameras[env_id]] for env_id in range(self.num_envs)]
+        if expected_paths != self.camera_prim_paths:
+            return False
+        for cam_id, tiled_camera in enumerate(self.tiled_cameras):
+            if tiled_camera is None or getattr(tiled_camera, "_render_product", None) is None:
+                return False
+            camera_resolution = cameras[0][cam_id]._resolution
+            height, width = camera_resolution[1], camera_resolution[0]
+            if list(getattr(tiled_camera, "camera_resolution", ())) != [width, height]:
+                return False
+        return True
+
     def reset(
         self,
     ):
@@ -183,14 +228,12 @@ class TiledCaptureManager:
         Only Hard Reset need which means if we reset simulation backend we need to initialize camera again
         Since Render product change, we also need to attch a new writer maybe
         """
-        if self.tiled_cameras:
-            paths = [[camera.prim_path for camera in cameras] for cameras in self.cameras]
-            if paths != self.camera_prim_paths or len(self.tiled_cameras) != self.num_cams:
-                raise RuntimeError("Camera topology changed during soft reset")
-            # Existing render products observe the same prims after pose reset.
-            # Reattaching on every soft reset leaks products/annotators and
-            # leaves step() reading the old entries at the start of the list.
+        if self._can_reuse_tiled_cameras():
+            self.cameras = self.camera_manager.cameras
+            self.camera_names = self.camera_manager.camera_names
             return
+        if self.tiled_cameras and self.require_stable_topology:
+            raise RuntimeError("Camera topology changed during soft reset")
         self.init_cameras()
 
     def destroy(self):
@@ -199,17 +242,9 @@ class TiledCaptureManager:
         This function will be called when we close the environment.
         """
 
-        self.cleanup_warnings = []
-        for camera in self.tiled_cameras:
-            camera.close()
-            self.cleanup_warnings.extend(getattr(camera, "_cleanup_warnings", []))
-        self.annotator.clear()
-        self.annotator_type.clear()
-        self.annotator_device.clear()
-        self.tiled_cameras.clear()
-        self.cameras.clear()
-        self.camera_names.clear()
-        self.sim = None
-        self.tiled_render_products.clear()
-        self._output_buffers.clear()
-        self.camera_prim_paths.clear()
+        try:
+            self._clear_tiled_cameras()
+        finally:
+            self.cameras.clear()
+            self.camera_names.clear()
+            self.sim = None

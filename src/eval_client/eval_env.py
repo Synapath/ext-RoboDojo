@@ -1,25 +1,39 @@
 from copy import deepcopy
-from datetime import datetime
 import importlib
 import inspect
 import json
 import os
+from pathlib import Path
+from tempfile import mkdtemp
 
 from client_server.ws.model_client import WsModelClient
 import numpy as np
 import transforms3d as t3d
 import websockets
 
-from env.global_configs import *
 from env.global_configs import BENCHMARK
 from env.observation_manager.obs_manager import ObsManager
 from env.seed_manager.seed_manager import SeedManager
+from src.eval_client.path_utils import (
+    make_run_id,
+    safe_path_component,
+    validate_resume_save_dir,
+)
+from src.eval_client.video_workspace import encoder_workspace
+from src.vlm_rubric.result_store import (
+    ResultStoreError,
+    resume_simulator_details,
+    save_simulator_manifest,
+    save_simulator_result,
+    sim_score_value,
+    sim_success_value,
+)
 from utils.cluttered_generator import UnStableError
-from utils.pipeline_utils import get_robot_action_dim_info
-from utils.save_file import VideoStreamWriter, format_video_saved_message, save_json
-from utils.performance import profiled
 from utils.episode_telemetry import EpisodeTelemetry
+from utils.performance import profiled
+from utils.pipeline_utils import get_robot_action_dim_info
 from utils.policy_execution import execution_client
+from utils.save_file import VideoStreamWriter, format_video_saved_message
 from utils.simulation_video_clock import SimulationVideoClock
 
 
@@ -62,6 +76,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             """Fresh job state, without reconstructing the task/Isaac environment."""
             if getattr(self, "video_writers", None):
                 raise RuntimeError("Cannot reset a job with unfinished video writers")
+            self._release_encoder_directory()
             previous_client = getattr(self, "model_client", None)
             if previous_client is not None:
                 previous_client.close()
@@ -90,30 +105,36 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             run_id = os.environ.get("ROBODOJO_RUN_ID")
             if not run_id:
-                run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                run_id = make_run_id()
                 os.environ["ROBODOJO_RUN_ID"] = run_id
+            run_id = safe_path_component(run_id, "ROBODOJO_RUN_ID")
             self.run_id = run_id
-            self.save_dir = os.path.join(
+            safe_task_name = safe_path_component(self.task_name, "task_name")
+            safe_policy_name = safe_path_component(self.policy_name, "policy_name")
+            safe_config_name = safe_path_component(self.config_name, "config_name")
+            safe_additional_info = safe_path_component(
+                self.additional_info,
+                "additional_info",
+                allow_empty=True,
+            )
+            eval_seed_component = safe_path_component(f"{self.eval_seed}_{safe_additional_info}", "eval seed")
+            expected_parent = Path(
                 os.environ.get("ROBODOJO_OUTPUT_ROOT", "eval_result"),
                 f"{BENCHMARK}",
-                self.task_name,
-                self.policy_name,
-                self.config_name,
-                str(self.eval_seed) + "_" + self.additional_info,
-                run_id,
+                safe_task_name,
+                safe_policy_name,
+                safe_config_name,
+                eval_seed_component,
             )
+            self.save_dir = str(expected_parent / run_id)
 
             if resume_state is not None:
                 resumed_save_dir = resume_state.get("save_dir")
                 if resumed_save_dir:
-                    self.save_dir = resumed_save_dir
+                    self.save_dir = str(validate_resume_save_dir(resumed_save_dir, expected_parent))
 
-            # Temp dir for in-progress streaming videos. Orphans left behind by
-            # a hard kill (SIGKILL/crash) can't be cleaned via the in-memory
-            # writer dict, so sweep them from disk on startup: any *.tmp.mp4
-            # here belongs to an unfinished episode that will be re-run.
-            self._stream_dir = os.path.join(self.save_dir, "_stream")
-            self._sweep_stream_dir()
+            self._video_workspace = None
+            self._stream_dir = None
 
             self.obs_config = deepcopy(self.eval_cfg.get("observation", {}))
             self.obs_config["save_dir"] = self.save_dir
@@ -138,6 +159,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self._continuous_video_used = False
             self._recording_log = None
             self.telemetry_enabled = bool(os.environ.get("SIM_SERVICE_SESSION_ID"))
+            self.capture_manager.require_stable_topology = self.telemetry_enabled
             self.telemetry = {}
             self.telemetry_actions = {}
             self.episode_nums = self.num_envs
@@ -148,6 +170,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.total_score = 0
 
             self.abandoned_seeds: set[int] = set()
+            self.unstable_seeds: set[int] = set()
             self.current_env_seed_map: dict[int, int] = {}
             self.eval_result = {
                 "success_rate": 0.0,
@@ -161,25 +184,23 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             completed_layout_ids: list[int] = []
             abandoned_layout_ids: list[int] = []
-            if resume_state is not None:
-                self.success_nums = int(resume_state.get("success_nums", 0))
-                self.fail_nums = int(resume_state.get("fail_nums", 0))
-                self.total_score = float(resume_state.get("total_score", 0.0))
-
-                resumed_details = resume_state.get("details") or {}
-
-                normalised_details = {}
-                for k, v in resumed_details.items():
-                    try:
-                        normalised_details[int(k)] = v
-                    except (TypeError, ValueError):
-                        normalised_details[k] = v
+            unstable_layout_ids: list[int] = []
+            resume_state = resume_state or {}
+            committed = resume_simulator_details(Path(self.save_dir) / "_result.json", resume_state.get("details") or {})
+            if committed or resume_state:
+                self.success_nums = sum(sim_success_value(record) for record in committed.values())
+                self.fail_nums = len(committed) - self.success_nums
+                self.total_score = sum(sim_score_value(record) for record in committed.values())
+                self.unstable_nums = int(resume_state.get("unstable_nums", 0))
+                normalised_details = {int(key): record for key, record in committed.items()}
                 self.eval_result["details"] = normalised_details
                 self.abandoned_seeds = set(int(s) for s in resume_state.get("abandoned_layout_ids", []))
+                self.unstable_seeds = set(int(s) for s in resume_state.get("unstable_layout_ids", []))
                 completed_layout_ids = [
                     int(v["layout_id"]) for v in normalised_details.values() if isinstance(v, dict) and "layout_id" in v
                 ]
                 abandoned_layout_ids = list(self.abandoned_seeds)
+                unstable_layout_ids = list(self.unstable_seeds)
                 eval_time = self.success_nums + self.fail_nums
                 if eval_time > 0:
                     self.eval_result["success_rate"] = self.success_nums / eval_time
@@ -188,12 +209,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 print(
                     f"[EvalEnv][resume] save_dir={self.save_dir} "
                     f"success={self.success_nums} fail={self.fail_nums} "
+                    f"unstable={self.unstable_nums} "
                     f"completed={len(completed_layout_ids)} "
-                    f"abandoned={len(abandoned_layout_ids)}"
+                    f"abandoned={len(abandoned_layout_ids)} "
+                    f"unstable_layouts={len(unstable_layout_ids)}"
                 )
             self.seed_manager.init_eval(
                 completed_layout_ids=completed_layout_ids,
                 abandoned_layout_ids=abandoned_layout_ids,
+                unstable_layout_ids=unstable_layout_ids,
             )
 
             self.deploy_cfg = config.deploy_cfg
@@ -224,19 +248,21 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self._bind_observations_after_reset = self.sim is not None
 
         def close(self):
-            self.stop_continuous_recording()
-            getattr(self, "telemetry", {}).clear()
-            getattr(self, "telemetry_actions", {}).clear()
-            if os.environ.get("SIM_SERVICE_SESSION_ID") or self._continuous_video_used:
-                # Interrupted service jobs retain partial videos as evidence.
-                for writers in self.video_writers.values():
-                    for writer in writers.values():
-                        writer.close(announce=False)
-                self.video_writers.clear()
-            else:
-                self._abort_video_writers()
-            self.obs_manager.reset()
-            super().close()
+            try:
+                self.stop_continuous_recording()
+            finally:
+                try:
+                    if os.environ.get("SIM_SERVICE_SESSION_ID") or self._continuous_video_used:
+                        self._retain_partial_video_writers()
+                    else:
+                        self._abort_video_writers()
+                finally:
+                    getattr(self, "telemetry", {}).clear()
+                    getattr(self, "telemetry_actions", {}).clear()
+                    try:
+                        self.obs_manager.reset()
+                    finally:
+                        super().close()
 
         def _post_setup_scene(self, sim):
             super()._post_setup_scene(sim)
@@ -248,12 +274,25 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             # Subsequent batches also reload layouts without _post_setup_scene.
             # Rebind descriptions after each soft reset, not only a new job.
             self._bind_observations_after_reset = self.sim is not None
-            seed = list(seed)
-            if len(seed) < self.num_envs:
-                seed = seed + [None] * (self.num_envs - len(seed))
-
-            real_indices = [i for i, s in enumerate(seed) if s is not None]
-            safe_seed = seed[real_indices[0]] if real_indices else 0
+            if seed is None:
+                seed = self.env_seeds
+                if seed is None:
+                    seed = self.seed_manager.get_seeds(max_count=self.num_envs)
+                seed = [] if seed is None else list(seed)
+            elif isinstance(seed, int | np.integer):
+                seed = [int(seed)]
+            else:
+                try:
+                    seed = list(seed)
+                except TypeError as exc:
+                    raise TypeError("seed must be None, an integer, or a sequence of integers") from exc
+            if len(seed) > self.num_envs:
+                raise ValueError("A reset cannot assign more layouts than environment slots")
+            seed += [None] * (self.num_envs - len(seed))
+            real_indices = [i for i, layout in enumerate(seed) if layout is not None]
+            if not real_indices:
+                raise ValueError("No active layouts for this reset")
+            safe_seed = seed[real_indices[0]]
             # Fill None positions with safe_seed so scene_manager can still load
             self.env_seeds = [s if s is not None else safe_seed for s in seed]
 
@@ -263,6 +302,9 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             # Discard any writers left open by a previous (e.g. crashed or
             # unstable) batch before starting a fresh one.
             self._abort_video_writers()
+            self._continuous_video_used = False
+            self.telemetry.clear()
+            self.telemetry_actions.clear()
             self.episode_nums = len(real_indices)
             self.unstable_envs = set()
 
@@ -293,10 +335,32 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
             self._align_layout_success()
             success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
-            unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
+            unstable_envs = [
+                idx
+                for idx in set(unstable_envs)
+                if idx < self.num_envs
+                and idx not in self.unstable_envs
+                and (not self.current_env_seed_map or idx in self.current_env_seed_map)
+            ]
+            if not success and not unstable_envs:
+                unstable_envs = [
+                    idx
+                    for idx in self.current_env_seed_map
+                    if not self.end_flag[idx] and idx not in self.unstable_envs
+                ]
             self.unstable_nums += len(unstable_envs)
             self.episode_nums -= len(unstable_envs)
+            self.unstable_envs.update(unstable_envs)
+            for env_idx in unstable_envs:
+                self.success[env_idx] = False
+                self.end_flag[env_idx] = True
+                if env_idx in self.current_env_seed_map:
+                    self.unstable_seeds.add(int(self.current_env_seed_map[env_idx]))
             if not success or self.episode_nums <= 0:
+                try:
+                    self.persist_resume_manifest()
+                except OSError as exc:
+                    raise ResultStoreError(f"Could not save unstable simulator layouts: {exc}") from exc
                 raise UnStableError("All scene Unstable Error!")
             if os.environ.get("SIM_SERVICE_SESSION_ID"):
                 import omni.usd
@@ -311,6 +375,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 if idx % 5 == 0:
                     self.obs_manager.render_for_capture()
                     self.obs_manager.get_obs()
+            if self.contact_monitor is not None:
+                self.contact_monitor.clear_buffers()
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
 
@@ -421,20 +487,28 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             return action_type[0]
 
         def take_action(self, action):
-            self.validate_action_dict(action)
-            self.take_action_batch([action], env_idx_list=[0])
+            normalized = self.validate_action_dict(action)
+            self.take_action_batch([normalized], env_idx_list=[0])
 
         @profiled("action")
         def take_action_batch(self, actions_list, env_idx_list=None):
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
             control_info_list = []
+            action_env_idx_list = []
             if env_idx_list is None:
                 env_idx_list = list(range(self.num_envs))
+            if len(actions_list) != len(env_idx_list):
+                raise ValueError(
+                    f"actions_list length {len(actions_list)} does not match env_idx_list length {len(env_idx_list)}"
+                )
+            validated_actions = []
             for idx, env_idx in enumerate(env_idx_list):
-                action = actions_list[idx]
-                self.validate_action_dict(action)
-                action_type = self.get_action_type(action)
+                normalized_action = self.validate_action_dict(actions_list[idx])
+                action_type = self.get_action_type(normalized_action)
+                validated_actions.append((env_idx, normalized_action, action_type))
+
+            for env_idx, action, action_type in validated_actions:
                 if self.take_action_cnt[env_idx] == self.step_lim or self.end_flag[env_idx]:
                     continue
 
@@ -517,32 +591,39 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                             pass
                 control_seq = self.process_control_info(control_info, env_idx)
                 control_info_list.append(control_seq)
+                action_env_idx_list.append(env_idx)
 
-            if len(control_info_list) > 0:
-                self.robot_manager.control_manager.push(env_idx_list, control_info_list)
-                while not self.have_empty(env_idx_list):
-                    self.step(env_idx_list=env_idx_list)
-                    if self.physx_monitor_enabled:
-                        self._check_physx_broken_envs()
-                        self._check_endpose_finite(env_idx_list)
+            with self.reward_action_context(action_env_idx_list):
+                if len(control_info_list) > 0:
+                    self.robot_manager.control_manager.push(action_env_idx_list, control_info_list)
+                    while not self.have_empty(action_env_idx_list):
+                        self.step(env_idx_list=action_env_idx_list)
+                        if self.physx_monitor_enabled:
+                            self._check_physx_broken_envs()
+                            self._check_endpose_finite(action_env_idx_list)
 
-            self.reward_manager.step(env_idx_list=env_idx_list)
+                if action_env_idx_list:
+                    self.reward_manager.step(env_idx_list=action_env_idx_list)
             if getattr(self, "interact", False):
                 if hasattr(self, "query_support_arm_traj"):
-                    for env_idx in env_idx_list:
+                    for env_idx in action_env_idx_list:
                         self.query_support_arm_traj(env_idx=env_idx)
                 if hasattr(self, "check_support_arm_stable"):
-                    for env_idx in env_idx_list:
+                    for env_idx in action_env_idx_list:
                         self.check_support_arm_stable(env_idx=env_idx)
             self.is_episode_end()
 
         def mark_env_unstable(self, env_idx):
             """Flag an env as unstable so run_eval drops it from the eval set.
 
-            Unstable envs produce no fail video and are not counted toward the
-            eval total (they are accounted under ``unstable_nums`` instead).
+            Unstable envs stop stepping immediately, produce no fail video, and
+            are not counted toward the eval total (they are accounted under
+            ``unstable_nums`` instead).
             """
             self.unstable_envs.add(env_idx)
+            self.success[env_idx] = False
+            self.end_flag[env_idx] = True
+            self._abort_video_writers(env_idx_list=[env_idx])
 
         def process_control_info(self, control_info, env_idx):
             """Expand one-step `control_info` into a per-step control sequence.
@@ -551,8 +632,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             (deep copies of the input), then overwrites arm/gripper positions
             frame by frame:
 
-            - First 80% (floor) steps: linear interpolation from current state
-                to target state.
+            - First 80% (floor) steps: linear interpolation from the current
+                arm state or previously committed gripper command to the target.
             - Last 20% steps: hold the target state.
 
             Notes:
@@ -564,7 +645,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             Args:
                     control_info: One-step target control dict for a single env.
-                    env_idx: Environment index used to read current robot states.
+                    env_idx: Environment index used to read robot state and the
+                        previously committed gripper command.
 
             Returns:
                     List[dict]: A control sequence of length `interpolation_nums`.
@@ -604,9 +686,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 key_name = self.robot_manager.process_name(robot.gripper_name)
                 if key_name in control_info.keys() and robot.ee_type == "gripper":
                     position = control_info[key_name]["position"][0]
-                    current_position = self.robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[
-                        env_idx
-                    ][0]
+                    current_position = self.robot_manager.control_manager.get_last_commanded_gripper(env_idx, key_name)
+                    if current_position is None:
+                        measured_position = self.robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[
+                            env_idx
+                        ]
+                        current_position = measured_position[0] if measured_position is not None else None
                     if current_position is not None:
                         interp_count = int(np.floor(interpolation_nums * 0.8))
 
@@ -631,19 +716,43 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             return control_info_list
 
-        def validate_action_dict(self, action_dict: dict) -> None:
-            """Validate that a policy action dict uses the expected per-arm keys
-            and per-key dimensions for this robot.
+        @staticmethod
+        def _has_bool_or_non_real_numeric(obj) -> bool:
+            if isinstance(obj, bool | np.bool_):
+                return True
+            if isinstance(obj, int | float | np.integer | np.floating):
+                return False
+            if isinstance(obj, np.ndarray):
+                if obj.dtype == np.bool_:
+                    return True
+                if obj.dtype == object:
+                    return any(EvalEnv._has_bool_or_non_real_numeric(x) for x in obj.flat)
+                return not (np.issubdtype(obj.dtype, np.integer) or np.issubdtype(obj.dtype, np.floating))
+            if isinstance(obj, list | tuple):
+                return any(EvalEnv._has_bool_or_non_real_numeric(x) for x in obj)
+            return True
+
+        def validate_action_dict(self, action_dict: dict) -> dict:
+            """Validate and normalize a policy action dict for this robot.
 
             Args:
-                action_dict: action mapping returned by the policy. Single-arm
-                    robots use unprefixed keys (e.g. ``arm_joint_state``,
-                    ``ee_pose``); bi-manual robots use ``left_``/``right_`` prefixes.
+                action_dict: action mapping returned by the policy. For a
+                    single arm, use ``arm_joint_state`` or ``arm_ee_pose``.
+                    Dual-arm targets use ``left_`` and ``right_`` prefixes.
+
+            Returns:
+                Normalized dict mapping each required key to a 1D float64
+                ``np.ndarray``.
 
             Raises:
-                ValueError: unexpected keys, forbidden prefixes, or wrong dimensions.
-                TypeError: a value is not array-like.
+                ValueError: unexpected keys, forbidden prefixes, wrong
+                    dimensions, non-finite values, or zero-norm quaternions.
+                TypeError: ``action_dict`` is not a dict or a value is not a
+                    real-numeric array-like (e.g. strings or booleans).
             """
+            if not isinstance(action_dict, dict):
+                raise TypeError(f"action_dict must be a dict, got {type(action_dict)}")
+
             arm_dims = deepcopy(self.robot_action_dim_info["arm_dim"])
             ee_dims = deepcopy(self.robot_action_dim_info["ee_dim"])
 
@@ -652,52 +761,59 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     f"robot_action_dim_info mismatch: len(arm_dim)={len(arm_dims)} != len(ee_dim)={len(ee_dims)}"
                 )
 
-            arm_count = len(arm_dims)
+            target_robots = [robot for robot in self.robot_manager.robot_list if robot.type == "target"]
+            if len(target_robots) != len(arm_dims):
+                raise ValueError(
+                    f"robot/action mismatch: {len(target_robots)} target arms but {len(arm_dims)} configured arms"
+                )
 
-            if arm_count == 1:
-                expected = {
-                    "arm_joint_state": arm_dims[0],
-                    "ee_joint_state": ee_dims[0],
-                    "ee_pose": 7,
-                    "tcp_pose": 7,
-                    "delta_ee_pose": 7,
-                }
-                forbidden_prefixes = ("left_", "right_")
+            expected = {}
+            joint_keys = []
+            ee_keys = []
+            ee_pose_keys = set()
+            for index, robot in enumerate(target_robots):
+                arm_key = self.robot_manager.process_name(robot.arm_name)
+                gripper_key = self.robot_manager.process_name(robot.gripper_name)
+                pose_key = f"{robot.arm_name.split('_')[0]}_ee_pose"
+                expected.update({arm_key: arm_dims[index], gripper_key: ee_dims[index], pose_key: 7})
+                joint_keys.extend((arm_key, gripper_key))
+                ee_keys.extend((pose_key, gripper_key))
+                ee_pose_keys.add(pose_key)
 
-            elif arm_count == 2:
-                expected = {
-                    "left_arm_joint_state": arm_dims[0],
-                    "left_ee_joint_state": ee_dims[0],
-                    "left_ee_pose": 7,
-                    "left_tcp_pose": 7,
-                    "left_delta_ee_pose": 7,
-                    "right_arm_joint_state": arm_dims[1],
-                    "right_ee_joint_state": ee_dims[1],
-                    "right_ee_pose": 7,
-                    "right_tcp_pose": 7,
-                    "right_delta_ee_pose": 7,
-                }
-                forbidden_prefixes = ()
-            else:
-                raise ValueError(f"Unsupported arm count: {arm_count}")
-
-            if forbidden_prefixes:
-                bad_prefixed_keys = [k for k in action_dict.keys() if k.startswith(forbidden_prefixes)]
-                if bad_prefixed_keys:
-                    raise ValueError(f"Single-arm robot should not contain prefixed keys, but got: {bad_prefixed_keys}")
             unexpected_keys = [k for k in action_dict if k not in expected]
             if unexpected_keys:
                 raise ValueError(f"Unexpected state keys: {unexpected_keys}")
 
+            has_joint = any(key in action_dict for key in joint_keys[::2])
+            has_ee = any(key in action_dict for key in ee_keys[::2])
+            if has_joint and has_ee:
+                raise ValueError("Action cannot mix joint-state and end-effector pose keys")
+            required_keys = joint_keys if has_joint else ee_keys if has_ee else []
+            if not required_keys:
+                raise ValueError("Action must contain a complete joint-state or end-effector-pose command")
+            missing_keys = [key for key in required_keys if key not in action_dict]
+            if missing_keys:
+                raise ValueError(f"Action is missing required keys: {missing_keys}")
+            extra_keys = [key for key in action_dict if key not in required_keys]
+            if extra_keys:
+                raise ValueError(f"Action mixes unsupported keys for this action type: {extra_keys}")
+
+            normalized = {}
             for key, expected_dim in expected.items():
-                if key not in action_dict.keys():
+                if key not in required_keys:
                     continue
                 value = action_dict[key]
 
-                if not isinstance(value, (np.ndarray, list, tuple)):
+                if not isinstance(value, np.ndarray | list | tuple):
                     raise TypeError(f"action_dict['{key}'] must be array-like, got {type(value)}")
 
-                arr = np.asarray(value)
+                if self._has_bool_or_non_real_numeric(value):
+                    raise TypeError(f"action_dict['{key}'] must contain real numeric values (no bool/str)")
+
+                try:
+                    arr = np.asarray(value, dtype=float)
+                except (TypeError, ValueError) as exc:
+                    raise TypeError(f"action_dict['{key}'] must contain numeric values") from exc
 
                 if arr.ndim != 1:
                     raise ValueError(f"action_dict['{key}'] must be 1D, got shape {arr.shape}")
@@ -706,6 +822,19 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     raise ValueError(
                         f"action_dict['{key}'] dim mismatch: expected {expected_dim}, got shape {arr.shape}"
                     )
+                if not np.isfinite(arr).all():
+                    raise ValueError(f"action_dict['{key}'] must contain only finite values")
+
+                if key in ee_pose_keys:
+                    quat_norm = float(np.linalg.norm(arr[3:7]))
+                    if quat_norm <= 1e-6:
+                        raise ValueError(
+                            f"action_dict['{key}'] quaternion must have non-zero norm, got {arr[3:7].tolist()}"
+                        )
+
+                normalized[key] = arr
+
+            return normalized
 
         def step(self, env_idx_list, decimation=1):
             meta_control_list = self.robot_manager.control_manager.pop(env_idx_list)
@@ -794,6 +923,9 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self.success[env_idx] = False
                     self.end_flag[env_idx] = True
                     self.episode_nums -= 1
+                    self.unstable_envs.add(env_idx)
+                    if env_idx in self.current_env_seed_map:
+                        self.unstable_seeds.add(int(self.current_env_seed_map[env_idx]))
 
         def resume_manifest_path(self) -> str:
             """Stable-but-run-id-tagged path for the resume manifest.
@@ -803,17 +935,22 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             never overwrite each other's manifest while still being easy to
             locate by humans.
             """
+            safe_task_name = safe_path_component(self.task_name, "task_name")
+            safe_policy_name = safe_path_component(self.policy_name, "policy_name")
+            safe_config_name = safe_path_component(self.config_name, "config_name")
+            safe_additional_info = safe_path_component(self.additional_info, "additional_info", allow_empty=True)
+            eval_seed_component = safe_path_component(f"{self.eval_seed}_{safe_additional_info}", "eval seed")
             return os.path.join(
                 os.environ.get("ROBODOJO_OUTPUT_ROOT", "eval_result"),
                 f"{BENCHMARK}",
-                self.task_name,
-                self.policy_name,
-                self.config_name,
-                str(self.eval_seed) + "_" + self.additional_info,
+                safe_task_name,
+                safe_policy_name,
+                safe_config_name,
+                eval_seed_component,
                 f"_resume_{self.run_id}.json",
             )
 
-        def persist_resume_manifest(self, restart_count: int = 0) -> str:
+        def persist_resume_manifest(self, restart_count: int = 0, *, batch_unstable=()) -> str:
             """Atomically persist enough state to resume after process death.
 
             Writes ``_resume_<run_id>.json`` next to the timestamped save_dir.
@@ -822,7 +959,6 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             via tmp + rename so a partial write cannot corrupt resume.
             """
             manifest_path = self.resume_manifest_path()
-            os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
             completed_layout_ids = sorted(
                 {
                     int(v["layout_id"])
@@ -830,6 +966,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     if isinstance(v, dict) and "layout_id" in v
                 }
             )
+            unstable_seeds = self.unstable_seeds.union(self.get_seeds_for_envs(batch_unstable))
             payload = {
                 "run_id": self.run_id,
                 "save_dir": self.save_dir,
@@ -840,17 +977,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 "additional_info": self.additional_info,
                 "success_nums": int(self.success_nums),
                 "fail_nums": int(self.fail_nums),
-                "unstable_nums": int(self.unstable_nums),
+                "unstable_nums": int(self.unstable_nums + len(batch_unstable)),
                 "total_score": float(self.total_score),
                 "completed_layout_ids": completed_layout_ids,
                 "abandoned_layout_ids": sorted(int(s) for s in self.abandoned_seeds),
+                "unstable_layout_ids": sorted(int(s) for s in unstable_seeds),
                 "details": self.eval_result.get("details", {}),
                 "restart_count": int(restart_count),
             }
-            tmp_path = manifest_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fp:
-                json.dump(payload, fp, indent=2, default=str)
-            os.replace(tmp_path, manifest_path)
+            save_simulator_manifest(Path(self.save_dir) / "_result.json", Path(manifest_path), payload)
             return manifest_path
 
         def _check_physx_broken_envs(self):
@@ -863,7 +998,11 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             if monitor.is_fatal():
                 raise self._PhysXFatalError(monitor.get_fatal_message())
             bad = monitor.get_broken_envs()
-            new_bad = {i for i in bad if i < self.num_envs and not self.end_flag[i]}
+            active_slots = getattr(self, "current_env_seed_map", None)
+            if active_slots:
+                new_bad = {i for i in bad if i in active_slots and not self.end_flag[i]}
+            else:
+                new_bad = {i for i in bad if i < self.num_envs and not self.end_flag[i]}
             if new_bad:
                 raise self._PhysXBrokenError(new_bad)
 
@@ -917,97 +1056,185 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.run_reward()
             if hasattr(self, "get_score"):
                 self.get_score()
+            batch_envs = list(self.current_env_seed_map)
             exist_envs = self.get_running_env_idx_list()
-            if getattr(self, "interact", False):
-                if hasattr(self, "query_support_arm_traj"):
-                    for env_idx in exist_envs:
-                        self.query_support_arm_traj(env_idx=env_idx)
-            if self.eval_batch:
-                self.eval_one_episode_batch()
-            else:
-                self.eval_one_episode()
-            success = 0
-            process_scores = self.reward_manager.get_score() if hasattr(self, "get_score") else None
+            if not batch_envs:
+                batch_envs = exist_envs
+            if exist_envs:
+                if getattr(self, "interact", False):
+                    if hasattr(self, "query_support_arm_traj"):
+                        for env_idx in exist_envs:
+                            self.query_support_arm_traj(env_idx=env_idx)
+                if self.eval_batch:
+                    self.eval_one_episode_batch()
+                else:
+                    self.eval_one_episode()
+            # A policy is allowed to return without calling take_action_batch.
+            # Force the task's terminal checks here so the initial success
+            # sentinel cannot turn an immediate quit into a 100-point episode.
+            active_after_policy = [
+                env_idx for env_idx in exist_envs if not self.end_flag[env_idx] and env_idx not in self.unstable_envs
+            ]
+            if active_after_policy:
+                final_rewards = self.reward_manager.get_reward(final_check=True, env_idx_list=active_after_policy)
+                for env_idx in active_after_policy:
+                    self.end_flag[env_idx] = True
+                    self.success[env_idx] = final_rewards[env_idx] > 1 - 1e-3
+            process_scores = (
+                self.reward_manager.get_score(
+                    reward_lst=[1.0 if self.success[env_idx] else 0.0 for env_idx in range(self.num_envs)]
+                )
+                if hasattr(self.reward_manager, "get_score")
+                else None
+            )
             # Envs flagged unstable during the episode (e.g. make_kong's
             # support-arm discard failed to knock the target tile down) are not
             # valid eval samples: skip their videos and exclude them from the
             # eval total, accounting them under unstable_nums instead.
-            unstable_in_batch = [e for e in exist_envs if e in self.unstable_envs]
-            if unstable_in_batch:
-                self.unstable_nums += len(unstable_in_batch)
-                self.episode_nums -= len(unstable_in_batch)
-            eval_envs = [e for e in exist_envs if e not in self.unstable_envs]
-            for idx, env_idx in enumerate(eval_envs):
-                index = idx + self.success_nums + self.fail_nums
-                episode_score = 0.0
-                tag = "fail"
-                if self.success[env_idx]:
-                    self.total_score += 1.0
-                    episode_score = 1.0
-                    success += 1
-                    tag = "success"
-                elif process_scores is not None:
-                    episode_score = process_scores[env_idx] / 100.0
-                    self.total_score += episode_score
+            records = []
+            videos = []
+            for env_idx in batch_envs:
+                if env_idx in self.unstable_envs:
+                    continue
+                success = bool(self.success[env_idx])
+                score = (
+                    1.0 if success else (float(process_scores[env_idx]) / 100.0 if process_scores is not None else 0.0)
+                )
+                index = len(self.eval_result["details"]) + len(records)
+                records.append({"layout_id": int(self.env_seeds[env_idx]), "success": success, "score": score})
+                videos.append((env_idx, index, "success" if success else "fail"))
 
-                # seed_list was filtered by completed/abandoned ids on resume,
-                # so seed_list.index(seed) no longer yields the original
-                # layout id. Since init_eval populates seed_list as
-                # range(N_layouts), seed == layout_id by construction; use
-                # env_seeds[env_idx] directly.
-                self.eval_result["details"][index] = {
-                    "layout_id": int(self.env_seeds[env_idx]),
-                    "success": bool(self.success[env_idx]),
-                    "score": episode_score,
-                }
-                if os.environ.get("SIM_SERVICE_PARENT_JOB_ID"):
-                    self.eval_result["details"][index].update(
-                        parent_job_id=os.environ["SIM_SERVICE_PARENT_JOB_ID"],
-                        shard_id=os.environ["SIM_SERVICE_SHARD_ID"],
-                    )
-                video_path = os.path.join(self.save_dir, f"episode_{index:07d}.mp4")
-                videos = self.save_video(env_idx, video_path, tag)
-                telemetry = self.telemetry.pop(env_idx, None)
-                if telemetry is not None:
-                    telemetry.save(
-                        os.path.join(self.save_dir, f"episode_{index:07d}.telemetry.json"),
-                        {"task": self.task_name, "env_config": self.config_name, "seed": int(self.eval_seed),
-                         "episode": int(index), "layout_id": int(self.env_seeds[env_idx])},
-                        videos,
-                    )
+            self._commit_batch(records, videos)
+            self._refresh_manifest()
 
-            # Drop streams for envs not saved this batch (e.g. unstable ones).
-            self._abort_video_writers()
-            self.telemetry.clear()
-            self.telemetry_actions.clear()
+        def _commit_batch(self, records, videos=()):
+            batch_unstable = [
+                i
+                for i, seed in self.current_env_seed_map.items()
+                if i in self.unstable_envs and seed not in self.unstable_seeds
+            ]
+            parent_job_id = os.environ.get("SIM_SERVICE_PARENT_JOB_ID")
+            if parent_job_id:
+                shard_id = os.environ["SIM_SERVICE_SHARD_ID"]
+                for record in records:
+                    record.update(parent_job_id=parent_job_id, shard_id=shard_id)
+            prior = self.eval_result["details"]
+            details = {**prior, **{i: d for i, d in enumerate(records, len(prior))}}
+            successes = self.success_nums + sum(record["success"] for record in records)
+            total_score = self.total_score + sum(record["score"] for record in records)
+            n = len(details)
+            result = {
+                **self.eval_result,
+                "details": details,
+                "eval_time": n,
+                "success_rate": successes / n if n else 0.0,
+                "score": 100 * total_score / n if n else 0.0,
+            }
+            result_path = Path(self.save_dir) / "_result.json"
+            try:
+                staged_videos = []
+                staged_telemetry = []
+                announcements = []
+                if videos:
+                    workspace = self._encoder_directory()
+                    for env_idx, index, tag in videos:
+                        stem = f"episode_{index:07d}"
+                        camera_videos, messages = self._finalize_episode_videos(
+                            env_idx, workspace / f"{stem}.mp4", tag, publish_dir=result_path.parent
+                        )
+                        staged_videos.extend(workspace / video["path"] for video in camera_videos.values())
+                        announcements.extend(messages)
+                        telemetry = self.telemetry.get(env_idx)
+                        if telemetry is not None:
+                            path = workspace / f"{stem}.telemetry.json"
+                            telemetry.save(
+                                path,
+                                {
+                                    "task": self.task_name,
+                                    "env_config": self.config_name,
+                                    "seed": int(self.eval_seed),
+                                    "episode": index,
+                                    "layout_id": details[index]["layout_id"],
+                                },
+                                camera_videos,
+                            )
+                            staged_telemetry.append(path)
+                if self.unstable_envs:
+                    # Exclusions have no entries in _result.json. Persist them against the
+                    # previous cursor before committing healthy episodes from a mixed batch.
+                    self.persist_resume_manifest(batch_unstable=batch_unstable)
+                save_simulator_result(
+                    result_path,
+                    result,
+                    expected_details=prior,
+                    staged_videos=staged_videos,
+                    staged_telemetry=staged_telemetry,
+                    manifest_path=Path(self.resume_manifest_path()),
+                )
+            except (OSError, ValueError) as exc:
+                raise ResultStoreError(f"Could not publish simulator batch in {self.save_dir}: {exc}") from exc
+            finally:
+                self._abort_video_writers()
+                self.telemetry.clear()
+                self.telemetry_actions.clear()
 
-            fail = self.episode_nums - success
-            self.success_nums += success
-            self.fail_nums += fail
-            eval_time = self.success_nums + self.fail_nums
-            if eval_time > 0:
-                self.eval_result["success_rate"] = self.success_nums / eval_time
-                self.eval_result["score"] = self.total_score / eval_time * 100
-            self.eval_result["eval_time"] = eval_time
-            save_json(self.eval_result, os.path.join(self.save_dir, "_result.json"))
-            # Refresh the resume manifest at the end of every batch so that a
-            # downstream SIGABRT (which beats the in-process PhysXFatalError
-            # handler) still recovers everything up to the previous batch.
+            self.eval_result = result
+            self.success_nums, self.fail_nums = successes, n - successes
+            self.total_score = total_score
+            self.unstable_nums += len(batch_unstable)
+            self.episode_nums -= len(batch_unstable)
+            self.unstable_seeds.update(self.get_seeds_for_envs(batch_unstable))
+            for message in announcements:
+                print(message)
+
+        def _refresh_manifest(self):
             try:
                 self.persist_resume_manifest()
-            except Exception as e:
-                print(f"[EvalEnv] persist_resume_manifest after run_eval failed: {e}")
+            except (OSError, ResultStoreError) as exc:
+                # The next restart recovers the committed batch from _result.json.
+                print(f"[EvalEnv] Could not refresh resume manifest: {exc}")
+
+        def record_batch_failure(self, error: Exception, env_idxs=None) -> None:
+            """Count a non-PhysX batch exception as failed eval samples."""
+            selected = None if env_idxs is None else set(int(idx) for idx in env_idxs)
+            failed_envs = []
+            for env_idx, seed in self.current_env_seed_map.items():
+                if env_idx in self.unstable_envs:
+                    continue
+                if selected is not None and env_idx not in selected:
+                    continue
+                failed_envs.append((env_idx, seed))
+
+            if not failed_envs and not self.unstable_envs:
+                self._abort_video_writers()
+                return
+
+            reason = f"{type(error).__name__}: {error}"[:500]
+            records = [
+                {"layout_id": int(seed), "success": False, "score": 0.0, "error": reason} for _, seed in failed_envs
+            ]
+            self._commit_batch(records)
+            for env_idx, _ in failed_envs:
+                self.success[env_idx] = False
+                self.end_flag[env_idx] = True
+            self.episode_nums = max(0, self.episode_nums - len(failed_envs))
+            self._refresh_manifest()
 
         def is_episode_end(self):
+            active_envs = [env_idx for env_idx in range(self.num_envs) if not self.end_flag[env_idx]]
+            if not active_envs:
+                return True
             pre_end_flag = deepcopy(self.end_flag)
-            final_check = False
-            for env_idx in range(self.num_envs):
-                if self.take_action_cnt[env_idx] >= self.step_lim or (
-                    not self.success[env_idx] and not self.end_flag[env_idx]
-                ):
-                    final_check = True
-                    break
-            reward_list = self.reward_manager.get_reward(final_check=final_check)
+            final_envs = [
+                env_idx
+                for env_idx in active_envs
+                if self.take_action_cnt[env_idx] >= self.step_lim or not self.success[env_idx]
+            ]
+            reward_list = self.reward_manager.get_reward(final_check=False, env_idx_list=active_envs)
+            if final_envs:
+                final_reward_list = self.reward_manager.get_reward(final_check=True, env_idx_list=final_envs)
+                for env_idx in final_envs:
+                    reward_list[env_idx] = final_reward_list[env_idx]
             for env_idx in range(self.num_envs):
                 if self.end_flag[env_idx]:
                     continue
@@ -1050,25 +1277,31 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 color = np.ascontiguousarray(color)
                 if color.ndim != 3 or color.shape[2] not in (3, 4):
                     continue
-                if cam_key not in writers:
-                    height, width, channels = color.shape
-                    tmp_path = os.path.join(self._stream_dir, f"env{env_idx}_{cam_key}.tmp.mp4")
-                    writers[cam_key] = VideoStreamWriter(tmp_path, height, width, channels, fps=fps)
-                writers[cam_key].append(color)
-                frames[cam_key] = writers[cam_key].n_frames - 1
+                try:
+                    if cam_key not in writers:
+                        height, width, channels = color.shape
+                        tmp_path = os.path.join(self._encoder_directory(), f"env{env_idx}_{cam_key}.tmp.mp4")
+                        # A full camera queue blocks the producer so the recording keeps every frame.
+                        writers[cam_key] = VideoStreamWriter(
+                            tmp_path,
+                            height,
+                            width,
+                            channels,
+                            fps=fps,
+                            queue_size=2,
+                        )
+                    writers[cam_key].append(color)
+                    frames[cam_key] = writers[cam_key].n_frames - 1
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise ResultStoreError(f"Could not record camera {cam_key} for env {env_idx}: {exc}") from exc
             return frames
 
-        def _sweep_stream_dir(self):
-            """Remove orphan temp videos left by a previous hard kill/crash."""
-            stream_dir = getattr(self, "_stream_dir", None)
-            if not stream_dir or not os.path.isdir(stream_dir):
-                return
-            for name in os.listdir(stream_dir):
-                if name.endswith(".tmp.mp4"):
-                    try:
-                        os.remove(os.path.join(stream_dir, name))
-                    except Exception:
-                        pass
+        def _encoder_directory(self):
+            if self._video_workspace is None:
+                workspace = encoder_workspace(Path(self.save_dir))
+                self._stream_dir = workspace.__enter__()
+                self._video_workspace = workspace
+            return self._stream_dir
 
         def _abort_video_writers(self, env_idx_list=None):
             """Close and delete partial videos for the given (or all) envs."""
@@ -1082,31 +1315,75 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     except Exception:
                         pass
 
+            self._release_encoder_directory()
+
+        def _release_encoder_directory(self):
+            workspace = getattr(self, "_video_workspace", None)
+            if workspace is None or self.video_writers:
+                return
+            try:
+                workspace.__exit__(None, None, None)
+            except OSError as exc:
+                print(f"[EvalEnv] Could not remove encoder scratch directory: {exc}")
+            finally:
+                self._video_workspace = None
+                self._stream_dir = None
+
+        def _retain_partial_video_writers(self):
+            """Keep decodable interrupted videos outside the result namespace."""
+            writers = [writer for cameras in self.video_writers.values() for writer in cameras.values()]
+            if not writers:
+                self._release_encoder_directory()
+                return
+            try:
+                root = Path(self.save_dir) / "_partial_videos"
+                root.mkdir(parents=True, exist_ok=True)
+                destination = Path(mkdtemp(prefix="interrupted-", dir=root))
+                for writer in writers:
+                    try:
+                        writer.close(announce=False)
+                        os.replace(writer.out_path, destination / Path(writer.out_path).name)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        print(f"[EvalEnv] Could not retain interrupted video {writer.out_path}: {error}")
+            finally:
+                self._abort_video_writers()
+
         @profiled("video_finalize")
-        def save_video(self, env_idx, video_path, tag):
+        def _finalize_episode_videos(self, env_idx, video_path, tag, *, publish_dir):
+            """Finish the encoders and return camera metadata for their destinations."""
+            writers = self.video_writers.get(env_idx, {})
             videos = {}
-            writers = self.video_writers.pop(env_idx, {})
-            for cam_key, writer in writers.items():
-                tmp_path = writer.out_path
-                final_path = video_path.replace(".mp4", f"_{cam_key}_{tag}.mp4")
-                try:
+            messages = []
+            try:
+                for writer in writers.values():
+                    writer.request_close()
+                for cam_key, writer in writers.items():
                     writer.close(announce=False)
-                except Exception as e:
-                    print(f"[EvalEnv] Failed to finalize video for env {env_idx} cam {cam_key}: {e}")
-                    writer.abort()
-                    continue
-                os.makedirs(os.path.dirname(final_path), exist_ok=True)
-                os.replace(tmp_path, final_path)
-                videos[cam_key] = {"path": os.path.basename(final_path), "fps": writer.fps}
-                print(
-                    format_video_saved_message(
-                        final_path,
-                        writer.n_frames,
-                        writer.width,
-                        writer.height,
-                        writer.fps,
+                    destination = video_path.with_name(f"{video_path.stem}_{cam_key}_{tag}.mp4")
+                    os.replace(writer.out_path, destination)
+                    videos[cam_key] = {"path": destination.name, "fps": writer.fps}
+                    messages.append(
+                        format_video_saved_message(
+                            str(publish_dir / destination.name),
+                            writer.n_frames,
+                            writer.width,
+                            writer.height,
+                            writer.fps,
+                        )
                     )
-                )
+            except Exception as exc:
+                raise ResultStoreError(f"Could not finalize video for env {env_idx}: {exc}") from exc
+            self.video_writers.pop(env_idx, None)
+            return videos, messages
+
+        def save_video(self, env_idx, video_path, tag):
+            """Finalize standalone recordings at the caller's requested location."""
+            base = Path(video_path)
+            base.parent.mkdir(parents=True, exist_ok=True)
+            videos, messages = self._finalize_episode_videos(env_idx, base, tag, publish_dir=base.parent)
+            self._release_encoder_directory()
+            for message in messages:
+                print(message)
             return videos
 
         def have_empty(self, env_idx_list=None):

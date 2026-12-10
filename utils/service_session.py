@@ -198,6 +198,8 @@ def completed_progress(env):
         "fail_nums": env.fail_nums, "total_score": env.total_score,
         "details": env.eval_result["details"],
         "abandoned_layout_ids": sorted(env.abandoned_seeds),
+        "unstable_layout_ids": sorted(env.unstable_seeds),
+        "unstable_nums": env.unstable_nums,
     }, allow_nan=False))
 
 
